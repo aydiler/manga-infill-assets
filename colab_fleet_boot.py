@@ -20,6 +20,13 @@ Endpoints (all gated by the X-Token header):
   POST /bg     {code,job} -> {started}                             run in a daemon thread (long ops)
   GET  /poll?job=         -> {log, done, err, secs, artifacts}     fetch a bg job's live state
   GET  /get?path=         -> raw bytes                             stream an artifact back
+  POST /shutdown          -> {stopping}                            end the worker cleanly (main() returns)
+
+Idle shutdown (2026-11-30): with no authenticated request and no running bg job for FLEET_IDLE_MIN minutes the
+worker ends itself. It RETURNS from main() (never os._exit): a Modal function that returns finishes its ephemeral app,
+which then stops; os._exit / a killed container made Modal restart it and keep billing (2026-10-19). A Kaggle script /
+Colab cell simply finishes (Kaggle frees the GPU at once; a Colab runtime still needs `colab-local <p> release` or its
+idle timeout).
 
 Config via env (all optional):
   FLEET_NAME   instance name              (default: hostname)
@@ -30,6 +37,7 @@ Config via env (all optional):
   FLEET_TOKEN  fixed auth token           (default: random)
   FLEET_TOPIC  ntfy announce topic        (default: colab-fleet-ahmet-9z3)
   FLEET_NTFY   ntfy base url              (default: https://ntfy.sh)
+  FLEET_IDLE_MIN  idle minutes before the worker ends itself (default: 30; 0 = never)
 """
 import os, io, re, json, time, socket, secrets, threading, platform, subprocess, contextlib, traceback
 import urllib.request
@@ -42,6 +50,9 @@ TOKEN  = os.environ.get("FLEET_TOKEN") or secrets.token_hex(8)
 TOPIC  = os.environ.get("FLEET_TOPIC", "colab-fleet-ahmet-9z3")
 NTFY   = os.environ.get("FLEET_NTFY", "https://ntfy.sh").rstrip("/")
 ANNOUNCE_DIR = os.path.expanduser("~/.colab/announce")
+IDLE_MIN = float(os.environ.get("FLEET_IDLE_MIN") or "30")
+LAST = [time.time()]          # last authenticated request (any endpoint counts as use)
+STOP = threading.Event()      # set by POST /shutdown
 
 
 def detect_device():
@@ -63,7 +74,8 @@ def detect_device():
             pass
     d.setdefault("accel", "cpu"); d.setdefault("kind", "cpu")
     try:
-        d["env"] = ("kaggle" if os.path.exists("/kaggle") else
+        d["env"] = ("modal" if os.environ.get("MODAL_TASK_ID") else
+                    "kaggle" if os.path.exists("/kaggle") else
                     "colab" if os.path.exists("/content") else "host")
     except Exception:
         pass
@@ -74,6 +86,7 @@ DEVICE = detect_device()
 # persistent experiment namespace — a model loaded in call N is still resident in call N+1
 G = {"__name__": "fleet", "G": None, "_jobs": {}}
 G["G"] = G
+G["_stop"] = STOP   # jobs end the worker cleanly with G["_stop"].set() (never os._exit: Modal restarts it)
 
 
 def _lan_ip():
@@ -114,7 +127,10 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def _auth(self):
-        return self.headers.get("X-Token") == TOKEN
+        ok = self.headers.get("X-Token") == TOKEN
+        if ok:
+            LAST[0] = time.time()
+        return ok
 
     def _send(self, code, body, ctype="application/json"):
         if isinstance(body, (dict, list)):
@@ -160,6 +176,10 @@ class H(BaseHTTPRequestHandler):
             return self._send(403, {"error": "auth"})
         ln = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(ln) or b"{}")
+        if u.path == "/shutdown":
+            print("[fleet] shutdown requested", flush=True)
+            STOP.set()
+            return self._send(200, {"stopping": True, "name": NAME})
         if u.path == "/bg":
             job = body.get("job", "job")
             _run_bg(job, body["code"])
@@ -293,8 +313,12 @@ def main():
     # subprocess died (quick tunnels die randomly; the old worker left a live-but-unreachable
     # url in the registry — seen on kaggle1 2026-10-11), and keeps this foreground loop
     # running = Colab "activity" so the runtime won't idle-disconnect.
-    while True:
-        time.sleep(30)
+    while not STOP.wait(30):
+        busy = any(not j["done"] for j in G["_jobs"].values())
+        idle = time.time() - LAST[0]
+        if IDLE_MIN > 0 and not busy and idle > IDLE_MIN * 60:
+            print(f"[fleet] idle {idle / 60:.0f} min (FLEET_IDLE_MIN={IDLE_MIN:g}), shutting down", flush=True)
+            break
         if proc is not None and proc.poll() is not None:
             print(f"[fleet] cloudflared died (rc={proc.returncode}) — restarting tunnel", flush=True)
             try:
@@ -303,6 +327,12 @@ def main():
             except Exception as e:
                 print(f"[fleet] tunnel restart failed: {e}", flush=True)
         announce(url)
+
+    # return normally (see module doc): stop serving, close the tunnel, let the caller finish
+    srv.shutdown()
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+    print(f"[fleet] {NAME} stopped", flush=True)
 
 
 if __name__ == "__main__":
